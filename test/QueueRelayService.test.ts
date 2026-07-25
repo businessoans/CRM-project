@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { RelayConfig } from '../src/config';
 import { MockAmiDriver } from '../src/asterisk/MockAmiDriver';
+import { AgentDirectory } from '../src/relay/AgentDirectory';
 import { QueueRelayService } from '../src/relay/QueueRelayService';
 import { InMemoryRelayStore } from '../src/relay/RelayStore';
 
@@ -14,14 +15,16 @@ const RELAY_CONFIG: RelayConfig = {
   agentCallerIdName: 'CRM Lead Call',
   originateTimeoutSeconds: 30,
   defaultCountryCode: '+91',
+  agentDidMap: {},
 };
 
-function makeService(driver: MockAmiDriver) {
+function makeService(driver: MockAmiDriver, agentDirectory?: AgentDirectory) {
   let counter = 0;
   return new QueueRelayService({
     driver,
     store: new InMemoryRelayStore(),
     config: RELAY_CONFIG,
+    agentDirectory,
     idGenerator: () => `call-${++counter}`,
     now: () => new Date('2026-07-25T00:00:00.000Z'),
   });
@@ -133,6 +136,30 @@ describe('QueueRelayService.placeCall', () => {
 
     expect(result.status).toBe('failed');
     expect(relay.getCall(result.callId)?.status).toBe('failed');
+  });
+
+  it('presents the pilot DID when the agent has no mapping', async () => {
+    const relay = makeService(driver, new AgentDirectory({ '2002': '+911140000001' }));
+    await relay.placeCall({ agentExtension: '1001', customerNumber: '9876543210' });
+    // 1001 is unmapped -> falls back to the configured pilot.
+    expect(driver.calls[0].callerIdNumber).toBe('+911140000000');
+  });
+
+  it("presents the agent's own DID when mapped", async () => {
+    const relay = makeService(driver, new AgentDirectory({ '1001': '+911140000001' }));
+    await relay.placeCall({ agentExtension: '1001', customerNumber: '9876543210' });
+    expect(driver.calls[0].callerIdNumber).toBe('+911140000001');
+    expect(driver.calls[0].channelVariables.CRM_OUTBOUND_CLID).toBe('+911140000001');
+  });
+
+  it('lets an explicit per-request DID override the mapping', async () => {
+    const relay = makeService(driver, new AgentDirectory({ '1001': '+911140000001' }));
+    await relay.placeCall({
+      agentExtension: '1001',
+      customerNumber: '9876543210',
+      outboundCallerIdNumber: '+911140000009',
+    });
+    expect(driver.calls[0].callerIdNumber).toBe('+911140000009');
   });
 
   it('rejects an invalid customer number before touching the PBX', async () => {

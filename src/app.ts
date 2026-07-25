@@ -1,6 +1,7 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 
 import { logger } from './logger';
+import { apiKeyAuth } from './middleware/apiKeyAuth';
 import { createCallsRouter } from './routes/calls';
 import type { QueueRelayService } from './relay/QueueRelayService';
 import type { AsteriskDriver } from './asterisk/types';
@@ -8,6 +9,8 @@ import type { AsteriskDriver } from './asterisk/types';
 export interface AppDeps {
   relay: QueueRelayService;
   driver: AsteriskDriver;
+  /** Accepted API keys; empty disables auth (dev/mock only). */
+  apiKeys: string[];
 }
 
 /**
@@ -18,6 +21,7 @@ export function createApp(deps: AppDeps): Express {
   const app = express();
   app.use(express.json());
 
+  // Health is intentionally unauthenticated so load balancers can probe it.
   app.get('/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
@@ -25,7 +29,8 @@ export function createApp(deps: AppDeps): Express {
     });
   });
 
-  app.use('/api/calls', createCallsRouter(deps.relay));
+  // Everything that can place a call requires a valid API key.
+  app.use('/api/calls', apiKeyAuth(deps.apiKeys), createCallsRouter(deps.relay));
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'Not found' });

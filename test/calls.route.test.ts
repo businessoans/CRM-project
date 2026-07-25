@@ -18,13 +18,13 @@ const RELAY_CONFIG: RelayConfig = {
   defaultCountryCode: '+91',
 };
 
-function buildApp(driver: MockAmiDriver) {
+function buildApp(driver: MockAmiDriver, apiKeys: string[] = []) {
   const relay = new QueueRelayService({
     driver,
     store: new InMemoryRelayStore(),
     config: RELAY_CONFIG,
   });
-  return { app: createApp({ relay, driver }), relay };
+  return { app: createApp({ relay, driver, apiKeys }), relay };
 }
 
 describe('HTTP API', () => {

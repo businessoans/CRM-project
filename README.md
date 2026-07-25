@@ -42,6 +42,8 @@ CRM UI ──POST /api/calls/click-to-call──▶ QueueRelayService ──▶ 
 | `src/relay/QueueRelayService.ts` | Core two-leg originate + number masking |
 | `src/relay/phone.ts` | E.164 normalisation and masking |
 | `src/relay/RelayStore.ts` | In-memory (swappable) call records |
+| `src/relay/AgentDirectory.ts` | Per-agent extension → outbound DID mapping |
+| `src/middleware/apiKeyAuth.ts` | API-key authentication for call endpoints |
 | `src/routes/calls.ts` | HTTP endpoints |
 | `dialplan/crm-queue-relay.conf` | Sample Asterisk dialplan (the second leg) |
 
@@ -58,17 +60,64 @@ By default `ASTERISK_DRIVER=mock`, so the service runs end-to-end with a
 simulated PBX. Point it at a real FreePBX box by setting `ASTERISK_DRIVER=ami`
 and the `AMI_*` variables (see `.env.example`).
 
+### With Docker
+
+```bash
+docker build -t crm-queue-relay .
+docker run --rm -p 3000:3000 --env-file .env crm-queue-relay
+```
+
+The image is multi-stage (build → slim runtime with prod deps only) and runs as
+a non-root user.
+
+## Authentication
+
+Placing a call spends money on the SIP trunk, so the `/api/calls/*` endpoints
+require an API key. Configure one or more comma-separated keys via `API_KEYS`
+and send one on each request as either header:
+
+```
+Authorization: Bearer <key>
+X-API-Key: <key>
+```
+
+- Missing key → `401`; wrong key → `403`.
+- Keys are compared by SHA-256 digest (no timing side-channel, never logged).
+- `/health` stays open for load-balancer probes.
+- **Fail-closed:** with `ASTERISK_DRIVER=ami` and no `API_KEYS`, the service
+  refuses to start. (Mock mode allows empty keys for local dev, with a warning.)
+
+## Per-agent outbound DID
+
+Give each agent their own DID from your carrier range so CDRs and customer
+call-backs resolve to the right agent instead of a shared pilot number. Map
+extensions to DIDs with `AGENT_DID_MAP` (JSON):
+
+```bash
+AGENT_DID_MAP={"1001":"+911140000001","1002":"+911140000002"}
+```
+
+Caller-ID precedence when placing a call:
+1. an explicit `outboundCallerIdNumber` in the request body,
+2. the agent's DID from `AGENT_DID_MAP`,
+3. the `OUTBOUND_CALLERID_NUMBER` pilot fallback.
+
+Set `DID_RANGE_START`/`DID_RANGE_END` and the service warns at startup about any
+mapping outside the range (the carrier rejects CLIs it did not allocate you).
+
 ## HTTP API
 
 ### `POST /api/calls/click-to-call`
 
-```json
-{
-  "agentExtension": "1001",
-  "customerNumber": "9876543210",
-  "crmReference": "lead-42"
-}
+```bash
+curl -X POST http://localhost:3000/api/calls/click-to-call \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <key>' \
+  -d '{"agentExtension":"1001","customerNumber":"9876543210","crmReference":"lead-42"}'
 ```
+
+Body fields: `agentExtension`, `customerNumber` (required); `outboundCallerIdNumber`,
+`crmReference` (optional).
 
 Bare national numbers get `DEFAULT_COUNTRY_CODE` (default `+91`) prepended.
 

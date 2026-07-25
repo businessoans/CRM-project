@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { RelayConfig } from '../config';
 import { logger } from '../logger';
 import type { AsteriskDriver, OriginateRequest } from '../asterisk/types';
+import type { AgentDirectory } from './AgentDirectory';
 import {
   assertValidExtension,
   maskNumber,
@@ -44,6 +45,8 @@ export interface QueueRelayDeps {
   driver: AsteriskDriver;
   store: RelayStore;
   config: RelayConfig;
+  /** Optional per-agent DID directory; falls back to the pilot when absent. */
+  agentDirectory?: AgentDirectory;
   /** Injectable for deterministic tests. */
   idGenerator?: () => string;
   now?: () => Date;
@@ -69,6 +72,7 @@ export class QueueRelayService {
   private readonly driver: AsteriskDriver;
   private readonly store: RelayStore;
   private readonly cfg: RelayConfig;
+  private readonly agentDirectory?: AgentDirectory;
   private readonly newId: () => string;
   private readonly now: () => Date;
 
@@ -76,6 +80,7 @@ export class QueueRelayService {
     this.driver = deps.driver;
     this.store = deps.store;
     this.cfg = deps.config;
+    this.agentDirectory = deps.agentDirectory;
     this.newId = deps.idGenerator ?? (() => randomUUID());
     this.now = deps.now ?? (() => new Date());
   }
@@ -98,8 +103,14 @@ export class QueueRelayService {
       updatedAt: timestamp,
     });
 
+    // Outbound caller-ID precedence:
+    //   1. explicit per-request override
+    //   2. the agent's own DID from the directory
+    //   3. the configured pilot number (fallback)
     const outboundCallerIdNumber =
-      input.outboundCallerIdNumber ?? this.cfg.outboundCallerIdNumber;
+      input.outboundCallerIdNumber ??
+      this.agentDirectory?.didFor(agentExtension) ??
+      this.cfg.outboundCallerIdNumber;
 
     const request: OriginateRequest = {
       agentChannel: `${this.cfg.agentChannelTech}/${agentExtension}`,

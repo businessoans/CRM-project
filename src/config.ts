@@ -15,6 +15,12 @@ export interface AmiConfig {
   reconnect: boolean;
 }
 
+/** An inclusive range of DIDs allocated to us by the carrier. */
+export interface DidRange {
+  start: string;
+  end: string;
+}
+
 export interface RelayConfig {
   /** Channel tech used to reach the agent device, e.g. "PJSIP" or "SIP". */
   agentChannelTech: string;
@@ -22,7 +28,10 @@ export interface RelayConfig {
   relayContext: string;
   /** Priority to enter the relay context at. */
   relayPriority: number;
-  /** Number presented to the CUSTOMER (the Airtel trunk DID/CLI). */
+  /**
+   * Fallback number presented to the CUSTOMER (the carrier pilot DID) when an
+   * agent has no per-agent DID mapping.
+   */
   outboundCallerIdNumber: string;
   /** Name presented to the customer. */
   outboundCallerIdName: string;
@@ -32,6 +41,15 @@ export interface RelayConfig {
   originateTimeoutSeconds: number;
   /** Country code prepended to bare national numbers. */
   defaultCountryCode: string;
+  /** Per-agent outbound DID: agent extension -> caller-ID number. */
+  agentDidMap: Record<string, string>;
+  /** Optional carrier DID range, used only to warn about bad mappings. */
+  didRange?: DidRange;
+}
+
+export interface AuthConfig {
+  /** Accepted API keys. Empty means auth is disabled (dev/mock only). */
+  apiKeys: string[];
 }
 
 export interface AppConfig {
@@ -39,6 +57,7 @@ export interface AppConfig {
   driver: DriverKind;
   ami: AmiConfig;
   relay: RelayConfig;
+  auth: AuthConfig;
 }
 
 function str(name: string, fallback: string): string {
@@ -62,6 +81,44 @@ function bool(name: string, fallback: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
 }
 
+/** Parse a comma-separated env var into a trimmed, non-empty string list. */
+function csv(name: string): string[] {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/** Parse a JSON object of string->string from an env var. */
+function jsonStringMap(name: string): Record<string, string> {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Environment variable ${name} must be valid JSON: ${String(err)}`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Environment variable ${name} must be a JSON object`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v !== 'string') {
+      throw new Error(`Environment variable ${name} must map strings to strings (key "${k}")`);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function optionalStr(name: string): string | undefined {
+  const v = process.env[name];
+  return v === undefined || v === '' ? undefined : v;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   // Bind env for the helpers above without threading it through each call.
   process.env = env;
@@ -70,6 +127,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (driverRaw !== 'ami' && driverRaw !== 'mock') {
     throw new Error(`ASTERISK_DRIVER must be "ami" or "mock", got "${driverRaw}"`);
   }
+
+  const didRangeStart = optionalStr('DID_RANGE_START');
+  const didRangeEnd = optionalStr('DID_RANGE_END');
+  const didRange =
+    didRangeStart && didRangeEnd ? { start: didRangeStart, end: didRangeEnd } : undefined;
 
   return {
     port: int('PORT', 3000),
@@ -90,6 +152,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       agentCallerIdName: str('AGENT_CALLERID_NAME', 'CRM Lead Call'),
       originateTimeoutSeconds: int('ORIGINATE_TIMEOUT_SECONDS', 30),
       defaultCountryCode: str('DEFAULT_COUNTRY_CODE', '+91'),
+      agentDidMap: jsonStringMap('AGENT_DID_MAP'),
+      didRange,
+    },
+    auth: {
+      apiKeys: csv('API_KEYS'),
     },
   };
 }
