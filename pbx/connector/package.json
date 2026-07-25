@@ -1,0 +1,14 @@
+{
+  "name": "airtel-pbx-crm-connector",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bridges Asterisk AMI events + CDR into the CRM telephony webhooks. Zero dependencies; requires Node 18+.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node connector.mjs",
+    "test": "node --test"
+  }
+}
