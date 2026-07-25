@@ -8,6 +8,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node connector.mjs"
+    "start": "node connector.mjs",
+    "test": "node --test"
   }
 }

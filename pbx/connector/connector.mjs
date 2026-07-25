@@ -10,11 +10,17 @@
 // the built-in `net` module) and the webhooks are called with global `fetch`
 // (Node 18+). Run this ON THE PBX BOX, next to Asterisk.
 //
-// Field mapping note: AMI event field names are stable for the standard
-// from-internal / from-airtel dialplan shipped in pbx/asterisk/. If you rename
-// contexts or channels, adjust `mapDirection` / `pickCustomer` below.
+// Pure parsing/mapping logic lives in ./events.mjs and is unit-tested.
 
 import net from "node:net";
+
+import {
+  backoffDelay,
+  buildCdr,
+  buildStateEvent,
+  isLoginSuccess,
+  parseFrames,
+} from "./events.mjs";
 
 // ── Config (from env) ───────────────────────────────────────────────────────
 const cfg = {
@@ -29,142 +35,100 @@ const cfg = {
   recordingUrlBase: (process.env.RECORDING_URL_BASE || "").replace(/\/+$/, ""),
   // Name of the trunk endpoint/context, used to tell inbound from outbound.
   trunkName: process.env.TRUNK_NAME || "airtel",
+  // Webhook delivery retries before an event is dropped (with backoff).
+  webhookMaxAttempts: Number(process.env.WEBHOOK_MAX_ATTEMPTS || 4),
+  heartbeatMs: Number(process.env.HEARTBEAT_MS || 60000),
 };
 
-function requireEnv() {
-  const missing = [];
-  if (!cfg.amiSecret) missing.push("AMI_SECRET");
-  if (!cfg.crmBaseUrl) missing.push("CRM_BASE_URL");
-  if (!cfg.webhookSecret) missing.push("TELEPHONY_WEBHOOK_SECRET");
-  if (missing.length) {
-    console.error(`[connector] missing env: ${missing.join(", ")}`);
+function validateConfig() {
+  const errors = [];
+  if (!cfg.amiSecret) errors.push("AMI_SECRET is required");
+  if (!cfg.crmBaseUrl) errors.push("CRM_BASE_URL is required");
+  else if (!/^https?:\/\//.test(cfg.crmBaseUrl))
+    errors.push("CRM_BASE_URL must start with http:// or https://");
+  if (!cfg.webhookSecret) errors.push("TELEPHONY_WEBHOOK_SECRET is required");
+  if (!Number.isInteger(cfg.amiPort) || cfg.amiPort <= 0)
+    errors.push(`AMI_PORT must be a positive integer (got "${process.env.AMI_PORT}")`);
+  if (errors.length) {
+    for (const e of errors) console.error(`[connector] config error: ${e}`);
     process.exit(1);
   }
 }
 
 const log = (...a) => console.log(new Date().toISOString(), "[connector]", ...a);
 
-// ── CRM webhook posting ──────────────────────────────────────────────────────
+const stats = { forwarded: 0, failed: 0, retried: 0 };
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── CRM webhook posting (with bounded retry + backoff) ───────────────────────
+// A transient CRM/network blip must not silently drop a call event, so we retry
+// with exponential backoff. 4xx (other than 429) won't succeed on retry, so we
+// give up immediately on those.
 async function postCrm(path, body) {
-  try {
-    const res = await fetch(`${cfg.crmBaseUrl}${path}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-telephony-secret": cfg.webhookSecret,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
+  const url = `${cfg.crmBaseUrl}${path}`;
+  for (let attempt = 0; attempt < cfg.webhookMaxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-telephony-secret": cfg.webhookSecret,
+        },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) {
+        stats.forwarded++;
+        return true;
+      }
+      const retriable = res.status === 429 || res.status >= 500;
       const t = await res.text().catch(() => "");
-      log(`POST ${path} -> ${res.status} ${t.slice(0, 160)}`);
+      log(`POST ${path} -> ${res.status} ${t.slice(0, 160)}${retriable ? " (will retry)" : ""}`);
+      if (!retriable) break; // 4xx: config/auth problem — retrying won't help
+    } catch (e) {
+      log(`POST ${path} attempt ${attempt + 1} failed: ${e.message}`);
     }
-  } catch (e) {
-    log(`POST ${path} failed:`, e.message);
+    if (attempt < cfg.webhookMaxAttempts - 1) {
+      stats.retried++;
+      await sleep(backoffDelay(attempt, { baseMs: 500, capMs: 10000 }));
+    }
   }
-}
-
-// ── Field helpers ────────────────────────────────────────────────────────────
-// Outbound calls originate in the from-internal context and Dial the trunk;
-// inbound calls arrive on the trunk channel / from-airtel context.
-function mapDirection(ev) {
-  const ctx = (ev.Context || ev.DestContext || "").toLowerCase();
-  const chan = (ev.Channel || "").toLowerCase();
-  const dchan = (ev.DestChannel || ev.DestinationChannel || "").toLowerCase();
-  const t = cfg.trunkName.toLowerCase();
-  if (ctx.includes("from-airtel") || chan.includes(t)) return "inbound";
-  if (ctx.includes("from-internal") || dchan.includes(t)) return "outbound";
-  return "unknown";
-}
-
-// The "customer" is the external party. For outbound it's the dialled number
-// (DestExten / Extension); for inbound it's the caller id number.
-function pickCustomer(ev, direction) {
-  if (direction === "inbound") return ev.CallerIDNum || ev.ConnectedLineNum || null;
-  return ev.DestExten || ev.Exten || ev.Extension || ev.Destination || null;
-}
-
-// "PJSIP/1001-00000abc" -> "1001"; "SIP/1002-..." -> "1002".
-function extenFromChannel(ch) {
-  const m = /^[A-Za-z0-9]+\/([^-@/]+)/.exec(ch || "");
-  return m ? m[1] : null;
-}
-
-function pickAgentExten(ev, direction) {
-  // Outbound: the agent is the originating channel's caller id / exten.
-  // Inbound: the agent is the extension being rung — parse it off the
-  // destination channel (ring-group Dials target channels, not an exten).
-  if (direction === "inbound")
-    return extenFromChannel(ev.DestChannel || ev.DestinationChannel) || ev.DestExten || ev.Exten || null;
-  return ev.CallerIDNum || extenFromChannel(ev.Channel) || ev.Exten || null;
+  stats.failed++;
+  log(`POST ${path} gave up after ${cfg.webhookMaxAttempts} attempts`);
+  return false;
 }
 
 // ── AMI event handling ───────────────────────────────────────────────────────
 function onEvent(ev) {
+  const opts = { trunkName: cfg.trunkName, recordingUrlBase: cfg.recordingUrlBase };
   switch (ev.Event) {
-    case "DialBegin": {
-      const direction = mapDirection(ev);
-      postCrm("/api/telephony/events", {
-        type: "ringing",
-        providerCallId: ev.Linkedid || ev.Uniqueid || "",
-        direction,
-        agentExten: pickAgentExten(ev, direction),
-        customerNumber: pickCustomer(ev, direction),
-        at: new Date().toISOString(),
-        raw: ev,
-      });
+    case "DialBegin":
+      // fire-and-forget: postCrm handles its own retries/logging
+      void postCrm(
+        "/api/telephony/events",
+        buildStateEvent("ringing", ev, { ...opts, at: new Date().toISOString() }),
+      );
       break;
-    }
-    case "Newstate": {
+    case "Newstate":
       if ((ev.ChannelStateDesc || "") !== "Up") break;
-      const direction = mapDirection(ev);
-      postCrm("/api/telephony/events", {
-        type: "answered",
-        providerCallId: ev.Linkedid || ev.Uniqueid || "",
-        direction,
-        agentExten: pickAgentExten(ev, direction),
-        customerNumber: pickCustomer(ev, direction),
-        at: new Date().toISOString(),
-        raw: ev,
-      });
+      void postCrm(
+        "/api/telephony/events",
+        buildStateEvent("answered", ev, { ...opts, at: new Date().toISOString() }),
+      );
       break;
-    }
-    case "Cdr": {
+    case "Cdr":
       // Emitted once per call at hangup (requires cdr_manager enabled).
-      const direction = mapDirection(ev);
-      const uid = ev.UniqueID || ev.Uniqueid || "";
-      postCrm("/api/telephony/cdr", {
-        providerCallId: uid,
-        direction,
-        agentId: ev.AccountCode || null,
-        agentExten:
-          direction === "inbound"
-            ? extenFromChannel(ev.DestinationChannel) || ev.Destination
-            : ev.Source,
-        fromNumber: ev.Source || null,
-        toNumber: ev.Destination || null,
-        customerNumber: direction === "inbound" ? ev.Source : ev.Destination,
-        startedAt: ev.StartTime || null,
-        answeredAt: ev.AnswerTime || null,
-        endedAt: ev.EndTime || null,
-        durationSec: ev.Duration || null,
-        talkSec: ev.BillableSeconds || null,
-        disposition: ev.Disposition || null,
-        recordingUrl: cfg.recordingUrlBase && uid ? `${cfg.recordingUrlBase}/${uid}.wav` : null,
-        // CDR(userfield) carries the CRM lead id set by the originate call.
-        leadId: ev.UserField && /^\d+$/.test(ev.UserField) ? ev.UserField : null,
-        raw: ev,
-      });
+      void postCrm("/api/telephony/cdr", buildCdr(ev, opts));
       break;
-    }
     default:
       break;
   }
 }
 
-// ── AMI connection + framing ─────────────────────────────────────────────────
-// AMI packets are CRLF-delimited "Key: Value" lines, packets separated by a
-// blank line (\r\n\r\n).
+// ── AMI connection + reconnect ────────────────────────────────────────────────
+let reconnectAttempt = 0;
+let heartbeat = null;
+
 function connect() {
   const sock = net.createConnection({ host: cfg.amiHost, port: cfg.amiPort });
   let buf = "";
@@ -175,25 +139,19 @@ function connect() {
   sock.on("connect", () => {
     log(`connected to AMI ${cfg.amiHost}:${cfg.amiPort}`);
     sock.write(
-      `Action: Login\r\nUsername: ${cfg.amiUser}\r\nSecret: ${cfg.amiSecret}\r\nEvents: call,cdr\r\n\r\n`
+      `Action: Login\r\nUsername: ${cfg.amiUser}\r\nSecret: ${cfg.amiSecret}\r\nEvents: call,cdr\r\n\r\n`,
     );
   });
 
   sock.on("data", (chunk) => {
     buf += chunk;
-    let idx;
-    while ((idx = buf.indexOf("\r\n\r\n")) !== -1) {
-      const raw = buf.slice(0, idx);
-      buf = buf.slice(idx + 4);
-      const pkt = {};
-      for (const line of raw.split("\r\n")) {
-        const c = line.indexOf(":");
-        if (c === -1) continue;
-        pkt[line.slice(0, c).trim()] = line.slice(c + 1).trim();
-      }
+    const { packets, rest } = parseFrames(buf);
+    buf = rest;
+    for (const pkt of packets) {
       if (!loggedIn) {
-        if (pkt.Response === "Success" && /authentication/i.test(pkt.Message || "")) {
+        if (isLoginSuccess(pkt)) {
           loggedIn = true;
+          reconnectAttempt = 0; // reset backoff on a healthy login
           log("AMI login OK — forwarding events to", cfg.crmBaseUrl);
         } else if (pkt.Response === "Error") {
           log("AMI login FAILED:", pkt.Message);
@@ -212,13 +170,27 @@ function connect() {
   });
 
   const reconnect = (why) => {
-    log(`AMI disconnected (${why}); reconnecting in 5s`);
-    setTimeout(connect, 5000);
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    const delay = backoffDelay(reconnectAttempt++, { baseMs: 1000, capMs: 30000 });
+    log(`AMI disconnected (${why}); reconnecting in ${Math.round(delay / 1000)}s`);
+    setTimeout(connect, delay);
   };
+
+  sock.once("close", () => reconnect("close"));
   sock.on("error", (e) => log("socket error:", e.message));
-  sock.on("close", () => reconnect("close"));
+
+  // Periodic liveness line so operators can see the connector is healthy.
+  if (cfg.heartbeatMs > 0) {
+    heartbeat = setInterval(() => {
+      log(`heartbeat forwarded=${stats.forwarded} retried=${stats.retried} failed=${stats.failed}`);
+    }, cfg.heartbeatMs);
+    heartbeat.unref?.();
+  }
 }
 
-requireEnv();
+validateConfig();
 log("starting Airtel-PBX -> CRM connector");
 connect();
