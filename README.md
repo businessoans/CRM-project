@@ -26,7 +26,10 @@ holds the **PBX side** of that integration:
 
 ```
 pbx/
-  RUNBOOK.md                     stand-up guide (host → config → verify)
+  RUNBOOK.md                     full stand-up guide (host → config → verify)
+  GO-LIVE.md                     day-1 guide: softphone, trunk debug, ARI ingress
+  fill-config.mjs                fill templates from your secrets (local, gitignored)
+  fill.env.example               inputs for fill-config.mjs
   asterisk/                      /etc/asterisk/ templates (fill placeholders)
     pjsip.conf                   Airtel trunk + per-agent extensions
     extensions.conf              dialplan (outbound CLI, recording, inbound)

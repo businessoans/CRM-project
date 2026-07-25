@@ -8,3 +8,5 @@ dist/
 # On-prem PBX: never commit filled secrets — only the *.example / template files.
 pbx/connector/.env
 pbx/**/*.filled.conf
+pbx/fill.env
+pbx/_filled/
