@@ -18,6 +18,25 @@ When an agent clicks "Call" on a lead:
 The raw customer number is never written to the store, the logs, or any HTTP
 response — only masked renderings such as `+9198****3210` leave the service.
 
+## Repository layout
+
+This repo holds **two complementary pieces** of the telephony integration:
+
+- **`src/`** — this standalone TypeScript **queue-relay microservice**. It uses
+  AMI `Originate` to place the privacy-preserving two-leg call and exposes a
+  small HTTP API. Self-contained, mockable, and unit-tested.
+- **`pbx/`** — the **on-premise deployment side**: Asterisk config templates for
+  the Airtel SIP trunk + agent extensions, and a zero-dependency
+  **AMI→webhook connector** (`pbx/connector/`) that pushes `ringing` / `answered`
+  / `cdr` events to a CRM's own `/api/telephony/*` endpoints (screen-pop + call
+  records). See [`pbx/RUNBOOK.md`](pbx/RUNBOOK.md).
+
+They are two routes to the same click-to-call goal — the `src/` service brokers
+the call itself, while `pbx/` is the switch config + event feed that a CRM with
+its own telephony endpoints (ARI-based dialing) would use. Every file under
+`pbx/` is a **template**: real passwords and IPs are `<<PLACEHOLDER>>`s and must
+only be filled in the deployed copies, never committed.
+
 ## Why a relay?
 
 Handing the customer number to the browser (a `tel:` link or WebRTC dial) leaks

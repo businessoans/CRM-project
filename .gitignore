@@ -5,3 +5,7 @@ coverage/
 .env
 .env.local
 .DS_Store
+
+# On-prem PBX: never commit filled secrets — only the *.example / template files.
+pbx/connector/.env
+pbx/**/*.filled.conf

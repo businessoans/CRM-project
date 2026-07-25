@@ -1,0 +1,23 @@
+# systemd unit for the AMI -> CRM connector.
+# Copy to /etc/systemd/system/airtel-crm-connector.service, adjust paths, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now airtel-crm-connector
+#   journalctl -u airtel-crm-connector -f
+
+[Unit]
+Description=Airtel-PBX -> CRM telephony connector
+After=network-online.target asterisk.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=asterisk
+WorkingDirectory=/opt/airtel-crm-connector
+# EnvironmentFile holds the secrets (chmod 600, root/asterisk-owned).
+EnvironmentFile=/opt/airtel-crm-connector/.env
+ExecStart=/usr/bin/node /opt/airtel-crm-connector/connector.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
